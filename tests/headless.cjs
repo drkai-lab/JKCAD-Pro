@@ -1,7 +1,7 @@
 // Headless functional test: injects a test script into the built single file,
 // runs it in Chromium, and checks the JSON report it leaves in the DOM.
 const fs = require('fs');
-const { execFileSync } = require('child_process');
+const { spawn } = require('child_process');
 const path = require('path');
 
 const root = path.join(__dirname, '..');
@@ -70,9 +70,32 @@ try{
  const refs=new Set([...step.matchAll(/#(\\d+)/g)].map(m=>m[1]));
  const missing=[...refs].filter(r=>!defined.has(r));
  ok('STEP refs resolve',missing.length===0,'missing='+missing.slice(0,5));
- return P.exportGLB().arrayBuffer().then(buf=>{
+ return P.exportGLB().arrayBuffer().then(async buf=>{
   const dv=new DataView(buf);
   ok('GLB magic',dv.getUint32(0,true)===0x46546c67&&dv.getUint32(8,true)===buf.byteLength,buf.byteLength);
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  P.setProjectName('backup-test-a.jkcad');
+  for(let i=0;i<7;i++){
+   P.addStandard('tube',{od:10+i,wall:2,length:20+i});
+   for(let t=0;t<50&&!(await P.backupNow());t++)await sleep(100);
+  }
+  let backups=await P.backups();
+  const aBackups=backups.filter(b=>b.name==='backup-test-a.jkcad');
+  ok('backups keep latest 5 per file',aBackups.length===5,aBackups.length);
+  P.setProjectName('backup-test-b.jkcad');
+  P.addStandard('tube',{od:12,wall:2,length:25});
+  await P.backupNow();
+  backups=await P.backups();
+  ok('different file gets its own backups',
+   backups.filter(b=>b.name==='backup-test-b.jkcad').length===1&&
+   backups.filter(b=>b.name==='backup-test-a.jkcad').length===5,
+   backups.map(b=>b.name).join(','));
+  const oldestA=backups.filter(b=>b.name==='backup-test-a.jkcad').at(-1);
+  const bodiesBefore=P.bodies().length;
+  await P.restoreBackup(oldestA.id);
+  ok('backup restore',document.title.includes('backup-test-a')&&
+   P.bodies().length>0&&P.bodies().length!==bodiesBefore,
+   document.title+' bodies='+P.bodies().length);
   P.openPanel();
   const stats=document.getElementById('proStats').textContent;
   ok('panel stats',stats.includes('体積')&&stats.includes('干渉'),stats.slice(0,80));
@@ -80,7 +103,7 @@ try{
   ok('palette opens',!document.getElementById('proPalette').hidden);
   ok('no page errors',R.errors.length===0,R.errors.join(' | '));
   finish();
- });
+ }).catch(e=>{R.fatal=e.message+' '+(e.stack||'');finish()});
 }catch(e){
  R.fatal=e.message+' '+(e.stack||'');
  finish();
@@ -110,22 +133,65 @@ function findChrome() {
   return '/opt/meta-chromium/chrome';
 }
 const chrome = findChrome();
-const out = execFileSync(chrome, [
-  '--headless=new', '--no-sandbox', '--disable-dev-shm-usage',
-  '--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader',
-  '--user-data-dir=/tmp/jkcad-pro-test-profile',
-  '--virtual-time-budget=15000', '--window-size=1400,900',
-  '--dump-dom', 'file://' + testFile,
-], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120000 });
 
-const m = out.match(/TESTJSON:(\{.*?\})<\/pre>/s);
-if (!m) { console.error('No test report in DOM'); process.exit(1); }
-const report = JSON.parse(m[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
-let failed = 0;
-for (const c of report.checks) {
-  console.log((c.pass ? 'PASS' : 'FAIL'), c.name, c.extra ? '(' + c.extra + ')' : '');
-  if (!c.pass) failed++;
+// Drive Chrome over CDP in real time: IndexedDB writes (autosave/backups)
+// never complete under --virtual-time-budget in headless shell.
+async function run() {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'jkcad-pro-test-'));
+  const proc = spawn(chrome, [
+    '--headless=new', '--no-sandbox', '--disable-dev-shm-usage',
+    '--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader',
+    '--user-data-dir=' + profile,
+    '--remote-debugging-port=0', '--window-size=1400,900', 'about:blank',
+  ], { stdio: 'ignore' });
+  try {
+    let port;
+    for (let i = 0; i < 100 && !port; i++) {
+      try {
+        port = fs.readFileSync(path.join(profile, 'DevToolsActivePort'), 'utf8')
+          .split('\n')[0];
+      } catch { await new Promise(r => setTimeout(r, 100)); }
+    }
+    if (!port) throw new Error('Chrome DevTools port not found');
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    const ws = new WebSocket(targets[0].webSocketDebuggerUrl);
+    await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+    let nextId = 1;
+    const pending = new Map();
+    ws.onmessage = event => {
+      const msg = JSON.parse(event.data);
+      if (pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+    };
+    const send = (method, params = {}) => new Promise(res => {
+      const id = nextId++;
+      pending.set(id, res);
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    await send('Page.enable');
+    await send('Page.navigate', { url: 'file://' + testFile });
+    let text = null;
+    for (let i = 0; i < 600 && !text; i++) {
+      const reply = await send('Runtime.evaluate', {
+        expression: "document.getElementById('test-result')?.textContent || ''",
+        returnByValue: true,
+      });
+      text = reply.result?.result?.value || null;
+      if (!text) await new Promise(r => setTimeout(r, 200));
+    }
+    ws.close();
+    if (!text) { console.error('No test report in DOM'); process.exit(1); }
+    const report = JSON.parse(text.replace(/^TESTJSON:/, ''));
+    let failed = 0;
+    for (const c of report.checks) {
+      console.log((c.pass ? 'PASS' : 'FAIL'), c.name, c.extra ? '(' + c.extra + ')' : '');
+      if (!c.pass) failed++;
+    }
+    if (report.fatal) { console.log('FATAL', report.fatal); failed++; }
+    console.log(failed ? `\n${failed} FAILED` : `\nALL ${report.checks.length} CHECKS PASSED`);
+    process.exitCode = failed ? 1 : 0;
+  } finally {
+    proc.kill();
+    fs.rmSync(profile, { recursive: true, force: true });
+  }
 }
-if (report.fatal) { console.log('FATAL', report.fatal); failed++; }
-console.log(failed ? `\n${failed} FAILED` : `\nALL ${report.checks.length} CHECKS PASSED`);
-process.exit(failed ? 1 : 0);
+run().catch(e => { console.error(e); process.exit(1); });

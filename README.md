@@ -38,6 +38,15 @@ with nuts, tap-drill and clearance hole cutters for the carve tool, tubes,
 angle iron and compression springs. They land next to your model, selected,
 ready to move. Everything is one undo step.
 
+Backups are the other thing I wanted. The original autosave keeps a single
+recovery record, so opening a second file quietly replaces the first one's
+safety net. Pro keeps the five most recent backups of every file separately,
+in the browser's IndexedDB, updated as you edit. Open another file and the
+previous file's five are still there; the panel lists them by file, and each
+one can be restored, downloaded as a `.jkcad`, or deleted. Restoring first
+backs up whatever you currently have open, so going back never costs you the
+present.
+
 For handing work to other software, the Pro panel exports OBJ, binary glTF,
 STEP AP214, DXF projections (top, front, side), a CSV parts list that groups
 identical bodies by quantity, and a JSON analysis report. The original STL,
@@ -94,6 +103,8 @@ JKCAD Proは、その続きを足した改変版です。作図の操作は元�
 PROボタン（またはCtrl+Kのコマンドパレット）から、物性計算・設計チェック・
 ミラー／配列複製・標準部品（平歯車、六角ボルト、タップ下穴の型、パイプ、
 Lアングル、ばね）・OBJ/glTF/STEP/DXF/部品表CSV出力が使えます。
+自動バックアップはファイルごとに最新5件を保持し、別のファイルを開いても
+前のファイルの履歴は消えません。パネルから復元・保存・削除ができます。
 ファイルサイズは元の2.81MBから1.34MBに減りました。背景写真のWebP化と
 アイコンの量子化によるもので、見た目は変わっていません。
 

@@ -103,7 +103,7 @@ def main() -> int:
     assert old in html, "restoreFeatures destructure not found"
     html = html.replace(old, new, 1)
     old = " data.extraFeatures=rest;\n if(Object.keys(rest).length)data.loadWarning=true;"
-    new = (" data.extraFeatures=rest;\n"
+    new = (" data.extraFeatures={...rest};\n"
            " if(proSettings&&typeof proSettings==='object'&&!Array.isArray(proSettings))"
            "data.extraFeatures['jkcad.pro.v1']=proSettings;\n"
            " if(Object.keys(rest).length)data.loadWarning=true;")

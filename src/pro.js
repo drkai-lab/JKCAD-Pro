@@ -3,7 +3,7 @@
 // analysis / duplication / standard-part / interchange tools while keeping the
 // single-file, offline design. Internal coordinates are [X, Z, -Y]; the UI and
 // exported files use CAD coordinates [X, Y, Z] with Z up, units in mm.
-const proVersion='1.0.0';
+const proVersion='1.1.0';
 const proMaterials=[
  ['PLA',1.24],['PETG',1.27],['ABS',1.04],['ASA',1.07],['TPU',1.21],
  ['ナイロン (PA)',1.14],['ポリカーボネート',1.20],['光造形レジン',1.10],
@@ -629,6 +629,197 @@ function proReport(){
   nearPairs:check.near.map(({pair,gap})=>({pair:pair.map(proName),gap_mm:gap}))};
 }
 
+// ---- Automatic backups: latest 5 per file ----
+// The upstream autosave keeps a single recovery record, so opening another
+// file replaces it. Pro keeps a separate rotating set of five backups for
+// every file (keyed by file handle when available, otherwise by name), so
+// switching files never destroys another file's history.
+const proBackupKeep=5;
+let proBackupDb=null,proBackupReady=false,proBackupDirty=false,
+ proBackupWriting=false,proBackupTimer=null,proBackupFileKey=null,
+ proBackupIdentity=null,proBackupHandle=null,proBackupStatus='自動バックアップ 準備中';
+function proBackupSafe(){
+ return canUseProject()&&!computing&&!rotationOpen()&&!offsetEdit&&!cubeDrag&&
+  !splitDrag&&!movePanel&&!document.querySelector('dialog[open]')&&
+  ['ground','body','sketch','hole'].includes(stage);
+}
+function proBackupHasDesign(){
+ return !!(stock.length||references.length||p.length||others.length||
+  drafts.size||sectionOn||undoList.length||redoList.length);
+}
+function proBackupTx(mode,run){
+ return new Promise((resolve,reject)=>{
+  const tx=proBackupDb.transaction('backups',mode),store=tx.objectStore('backups');
+  let result;
+  try{result=run(store)}catch(e){reject(e);return}
+  tx.oncomplete=()=>resolve(result);
+  tx.onerror=tx.onabort=()=>reject(tx.error||new Error('backup transaction failed'));
+ });
+}
+function proBackupAll(){
+ return new Promise((resolve,reject)=>{
+  const req=proBackupDb.transaction('backups').objectStore('backups').getAll();
+  req.onsuccess=()=>resolve(req.result.sort((a,b)=>b.time-a.time));
+  req.onerror=()=>reject(req.error);
+ });
+}
+async function proBackupResolveKey(){
+ const identity=(projectName||'')+'\0'+(projectHandle?.name||'');
+ if(identity===proBackupIdentity&&projectHandle===proBackupHandle&&proBackupFileKey)
+  return proBackupFileKey;
+ const all=await proBackupAll();
+ let key=null;
+ if(projectHandle){
+  for(const entry of all){
+   if(entry.handle&&entry.name===projectName){
+    try{if(await projectHandle.isSameEntry(entry.handle)){key=entry.fileKey;break}}catch{}
+   }
+  }
+  if(!key)key='handle:'+(crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random());
+ }else if(projectName){
+  key=all.find(e=>e.name===projectName&&!e.handle)?.fileKey||'name:'+projectName;
+ }else{
+  key=all.find(e=>!e.name)?.fileKey||'untitled';
+ }
+ proBackupIdentity=identity;proBackupHandle=projectHandle;proBackupFileKey=key;
+ return key;
+}
+async function proBackupHash(blob){
+ const bytes=new Uint8Array(await blob.arrayBuffer());
+ let hash=0x811c9dc5;
+ for(const byte of bytes){hash^=byte;hash=Math.imul(hash,0x01000193)}
+ return blob.size+':'+(hash>>>0).toString(16);
+}
+async function proBackupPrune(fileKey){
+ const all=await proBackupAll();
+ const mine=all.filter(e=>e.fileKey===fileKey);
+ const excess=mine.slice(proBackupKeep);
+ if(excess.length)await proBackupTx('readwrite',store=>{
+  for(const entry of excess)store.delete(entry.id);
+ });
+ return mine.length-excess.length;
+}
+async function proBackupNow(){
+ if(!proBackupReady||proBackupWriting||!proBackupSafe()||!proBackupHasDesign())
+  return false;
+ proBackupWriting=true;
+ try{
+  const data=projectState();
+  let limit=40,blob,steps;
+  for(;;){
+   try{
+    const saved=recoveryProject(data,limit);
+    steps=saved.undo.length+saved.redo.length;
+    blob=await packProject(saved);
+    break;
+   }catch(e){if(!limit)throw e;limit=Math.floor(limit/2)}
+  }
+  const fileKey=await proBackupResolveKey();
+  const hash=await proBackupHash(blob);
+  const all=await proBackupAll();
+  if(all.find(e=>e.fileKey===fileKey)?.hash===hash){proBackupDirty=false;return false}
+  const entry={id:Date.now()+'-'+Math.random().toString(36).slice(2),
+   fileKey,name:projectName||'',handle:projectHandle||null,time:Date.now(),
+   exportName,steps,hash,size:blob.size,blob};
+  try{
+   await proBackupTx('readwrite',store=>store.put(entry));
+  }catch(e){
+   if(e?.name!=='QuotaExceededError')throw e;
+   // Make room by dropping the oldest backup that is not a file's latest.
+   const latest=new Set(),droppable=[];
+   for(const old of all){
+    if(latest.has(old.fileKey))droppable.push(old);else latest.add(old.fileKey);
+   }
+   if(!droppable.length)throw e;
+   await proBackupTx('readwrite',store=>{
+    for(const old of droppable.slice(-5))store.delete(old.id);
+    store.put(entry);
+   });
+  }
+  const kept=await proBackupPrune(fileKey);
+  proBackupDirty=false;
+  proBackupStatus='自動バックアップ '+(projectName||'無題')+' 最新'+kept+'件 / '+
+   new Date(entry.time).toLocaleTimeString('ja-JP');
+  proRenderBackups();
+  return true;
+ }catch(e){
+  proBackupStatus='自動バックアップ 失敗: '+(e?.message||e);
+  proRenderBackups();
+  return false;
+ }finally{proBackupWriting=false}
+}
+function proBackupSchedule(){
+ if(!proBackupReady)return;
+ proBackupDirty=true;
+ clearTimeout(proBackupTimer);
+ proBackupTimer=setTimeout(()=>{if(proBackupDirty)proBackupNow()},1500);
+}
+async function proBackupList(){
+ if(!proBackupReady)return [];
+ const all=await proBackupAll();
+ return all.map(({blob,handle,...meta})=>meta);
+}
+async function proBackupRestore(id){
+ if(!proBackupReady)return false;
+ const entry=(await proBackupAll()).find(e=>e.id===id);
+ if(!entry)return false;
+ if(proBackupHasDesign())await proBackupNow(); // keep the current work first
+ const data=await unpackProject(entry.blob);
+ // Like opening a file, unreadable extra info still restores the model;
+ // replaceProject warns and renames in that case.
+ replaceProject(data,entry.name||'',null);
+ exportName=typeof entry.exportName==='string'?entry.exportName:'';
+ proBackupIdentity=(projectName||'')+'\0'+(projectHandle?.name||'');
+ proBackupHandle=projectHandle;proBackupFileKey=entry.fileKey;
+ proBackupDirty=false;
+ tell('バックアップ（'+new Date(entry.time).toLocaleString('ja-JP')+'）を復元しました。');
+ proRefresh();
+ return true;
+}
+async function proBackupDelete(id){
+ if(!proBackupReady)return false;
+ await proBackupTx('readwrite',store=>store.delete(id));
+ proRenderBackups();
+ return true;
+}
+async function proBackupDownload(id){
+ const entry=(await proBackupAll()).find(e=>e.id===id);
+ if(!entry)return false;
+ const stamp=new Date(entry.time).toISOString().slice(0,19).replace(/[:T]/g,'-');
+ proDownload(entry.blob,(entry.name||'無題').replace(/\.jkcad$/i,'')+
+  '_backup_'+stamp+'.jkcad');
+ return true;
+}
+if(typeof indexedDB!=='undefined'){
+ for(const type of ['pointerup','change','click','keyup','wheel'])
+  window.addEventListener(type,event=>{
+   if(event.target?.closest?.('#proPanel,#files,dialog'))return;
+   proBackupSchedule();
+  },true);
+ window.addEventListener('pagehide',()=>{if(proBackupDirty)proBackupNow()});
+ document.addEventListener('visibilitychange',()=>{
+  if(document.hidden&&proBackupDirty)proBackupNow();
+ });
+ setInterval(()=>{if(proBackupDirty)proBackupNow()},15000);
+ try{
+  const open=indexedDB.open('JKCAD-Pro-Backups',1);
+  open.onupgradeneeded=()=>open.result.createObjectStore('backups',{keyPath:'id'});
+  open.onerror=open.onblocked=()=>{
+   proBackupStatus='自動バックアップ 利用不可（IndexedDBを開けません）';
+  };
+  open.onsuccess=()=>{
+   proBackupDb=open.result;
+   proBackupDb.onversionchange=()=>proBackupDb.close();
+   proBackupReady=true;
+   proBackupStatus='自動バックアップ 有効（ファイルごとに最新'+proBackupKeep+'件）';
+   proRenderBackups();
+   if(proBackupHasDesign())proBackupSchedule();
+  };
+ }catch{proBackupStatus='自動バックアップ 利用不可'}
+}else{
+ proBackupStatus='自動バックアップ 利用不可（IndexedDBなし）';
+}
+
 // ---- Pro panel UI ----
 const proCss=document.createElement('style');
 proCss.textContent=`
@@ -655,6 +846,10 @@ proCss.textContent=`
  border-radius:9px;padding:9px;font:12px/1.65 ui-monospace,monospace;max-height:300px;overflow:auto}
 #proStats .bad{color:#a8251c;font-weight:700}
 #proPanel .note{color:#52697a;font-size:12px}
+#proBackupList{display:grid;gap:6px}
+#proBackupList .item{display:flex;flex-wrap:wrap;gap:5px;align-items:center;
+ background:#f2f8fa;border:1px solid #d7e6ec;border-radius:9px;padding:7px 9px}
+#proBackupList .when{margin-right:auto;font:12px ui-monospace,monospace}
 #proPalette{position:fixed;inset:0;z-index:20;background:#14344755;display:grid;place-items:start center;padding-top:12vh}
 #proPalette[hidden]{display:none}
 #proPalette .box{width:min(520px,94vw);background:#fff;border-radius:14px;box-shadow:0 18px 54px #0005;overflow:hidden}
@@ -740,6 +935,13 @@ proPanel.innerHTML=`
   <button type="button" data-pro-export="json">解析レポート JSON</button></div>
  <p class="note">OBJ・DXF・STEPはmm。glTFは仕様どおりメートル単位で出力します。STEPは平面三角形のファセット形式です。</p>
 </details>
+<details><summary>自動バックアップ（ファイルごとに最新5件）</summary>
+ <div class="row"><span id="proBackupStatus">自動バックアップ 準備中</span></div>
+ <div class="row"><label>ファイル <select id="proBackupFile"></select></label>
+ <button type="button" id="proBackupNow">今すぐバックアップ</button></div>
+ <div id="proBackupList"></div>
+ <p class="note">編集のたびに自動で保存し、ファイルごとに最新5件を残します。別のファイルを開いても、前のファイルのバックアップは消えません。復元する前に現在の作業もバックアップします。</p>
+</details>
 <p class="note">原作 JKCAD（川俣 純）CC BY 4.0 を改変。Pro機能は単一HTML・オフライン動作を維持し、背景画像の軽量化で本体を約半分にしています。</p>`;
 document.body.append(proPanel);
 const proToggle=document.createElement('button');
@@ -798,8 +1000,55 @@ function proRenderStats(){
 let proLastStock=null,proLastPicked='';
 function proRefresh(){
  if(proPanel.hidden)return;
- proSyncSettingsUI();proRenderStats();
+ proSyncSettingsUI();proRenderStats();proRenderBackups();
  proLastStock=stock;proLastPicked=[...picked].join(',');
+}
+let proBackupSelectedFile='';
+async function proRenderBackups(){
+ if(proPanel.hidden)return;
+ const status=proEl('proBackupStatus'),select=proEl('proBackupFile'),
+  list=proEl('proBackupList');
+ if(!status)return;
+ status.textContent=proBackupStatus;
+ if(!proBackupReady){list.textContent='';return}
+ const all=await proBackupList().catch(()=>[]);
+ const groups=new Map();
+ for(const entry of all){
+  if(!groups.has(entry.fileKey))groups.set(entry.fileKey,[]);
+  groups.get(entry.fileKey).push(entry);
+ }
+ const currentKey=proBackupFileKey;
+ if(!groups.has(proBackupSelectedFile))
+  proBackupSelectedFile=groups.has(currentKey)?currentKey:(all[0]?.fileKey||'');
+ select.innerHTML='';
+ for(const [key,entries] of groups){
+  const option=document.createElement('option');
+  option.value=key;
+  option.textContent=(entries[0].name||'無題')+'（'+entries.length+'件）'+
+   (key===currentKey?' ← 現在':'');
+  select.append(option);
+ }
+ select.value=proBackupSelectedFile;
+ list.innerHTML='';
+ const entries=groups.get(proBackupSelectedFile)||[];
+ if(!entries.length){
+  list.textContent='まだバックアップがありません。編集すると自動で保存されます。';
+  return;
+ }
+ for(const entry of entries){
+  const item=document.createElement('div');item.className='item';
+  const when=document.createElement('span');when.className='when';
+  when.textContent=new Date(entry.time).toLocaleString('ja-JP')+' / '+
+   Math.max(1,Math.round(entry.size/1024))+' KB';
+  item.append(when);
+  for(const [label,action] of [['復元','restore'],['保存','download'],['削除','delete']]){
+   const button=document.createElement('button');
+   button.type='button';button.textContent=label;
+   button.dataset.proBackup=action;button.dataset.proBackupId=entry.id;
+   item.append(button);
+  }
+  list.append(item);
+ }
 }
 setInterval(()=>{
  if(proPanel.hidden)return;
@@ -814,6 +1063,28 @@ function proOpenPanel(open){
 proToggle.onclick=()=>proOpenPanel(proPanel.hidden);
 proEl('proClose').onclick=()=>proOpenPanel(false);
 proEl('proAnalyze').onclick=proRefresh;
+proEl('proBackupNow').onclick=async()=>{
+ const saved=await proBackupNow();
+ tell(saved?'バックアップしました。':'変更がないため、バックアップは追加していません。');
+ proRenderBackups();
+};
+proEl('proBackupFile').onchange=e=>{
+ proBackupSelectedFile=e.target.value;proRenderBackups();
+};
+proEl('proBackupList').addEventListener('click',async e=>{
+ const button=e.target.closest?.('[data-pro-backup]');
+ if(!button)return;
+ const {proBackup:action,proBackupId:id}=button.dataset;
+ try{
+  if(action==='restore'){
+   if(confirm('このバックアップを復元しますか？現在の作業は先にバックアップします。'))
+    await proBackupRestore(id);
+  }else if(action==='download')await proBackupDownload(id);
+  else if(action==='delete'&&confirm('このバックアップを削除しますか？'))
+   await proBackupDelete(id);
+ }catch(error){tell('バックアップ操作に失敗しました: '+error.message)}
+ proRenderBackups();
+});
 proEl('proScope').onchange=e=>{proSaveSettings({scope:e.target.value});proRefresh()};
 proEl('proUnit').onchange=e=>{proSaveSettings({unit:e.target.value});proRefresh()};
 proEl('proMaterial').onchange=e=>{
@@ -889,7 +1160,9 @@ function proCommands(){
   ['OBJで出力','',()=>proPanel.querySelector('[data-pro-export=obj]').click()],
   ['glTFで出力','.glb',()=>proPanel.querySelector('[data-pro-export=glb]').click()],
   ['DXFで出力','投影図',()=>proPanel.querySelector('[data-pro-export=dxf]').click()],
-  ['部品表CSVを出力','BOM',()=>proPanel.querySelector('[data-pro-export=bom]').click()]
+  ['部品表CSVを出力','BOM',()=>proPanel.querySelector('[data-pro-export=bom]').click()],
+  ['今すぐバックアップ','ファイルごとに最新5件',()=>proBackupNow()],
+  ['バックアップ一覧','復元・保存・削除',()=>proOpenPanel(true)]
  ];
  for(const el of document.querySelectorAll('nav button, #modes button, #controls button')){
   const label=(el.getAttribute('aria-label')||el.title||el.textContent||'').trim();
@@ -959,6 +1232,12 @@ window.JKCADPro={
  exportGLB:()=>{const b=proExportBodies();return b?proGLB(b):null},
  openPanel:()=>proOpenPanel(true),openPalette:proOpenPalette,
  settings:()=>proSettings(),
- setSettings:patch=>{proSaveSettings(patch);proRefresh()}
+ setSettings:patch=>{proSaveSettings(patch);proRefresh()},
+ backups:()=>proBackupList(),
+ backupNow:()=>proBackupNow(),
+ restoreBackup:id=>proBackupRestore(id),
+ deleteBackup:id=>proBackupDelete(id),
+ downloadBackup:id=>proBackupDownload(id),
+ setProjectName:name=>identifyProject(name,projectHandle)
 };
 proSyncSettingsUI();
