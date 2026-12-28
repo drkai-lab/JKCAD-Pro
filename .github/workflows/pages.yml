@@ -31,7 +31,10 @@ jobs:
           python3 build.py
           mkdir -p _site
           cp dist/JKCAD-Pro.html _site/index.html
+          python3 scripts/screenshot.py /usr/bin/google-chrome _site/screenshot.webp
       - uses: actions/configure-pages@v5
+        with:
+          enablement: true
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site

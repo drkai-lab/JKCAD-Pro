@@ -15,7 +15,7 @@ original was three background photographs for the perspective view, so those
 are now WebP, and the icons are palette-quantised. Nothing you can see got
 worse; the file just stopped carrying photographs at print resolution.
 
-![JKCAD Pro with a gear, a hex bolt and nut, and a spring, next to the Pro panel](assets/screenshot.webp)
+![JKCAD Pro with a gear, a hex bolt and nut, and a spring, next to the Pro panel](https://drkai-lab.github.io/JKCAD-Pro/screenshot.webp)
 
 ## Using it
 

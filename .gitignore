@@ -1,5 +1,6 @@
 dist/
 upstream/
+assets/screenshot.webp
 __pycache__/
 node_modules/
 *.pyc
