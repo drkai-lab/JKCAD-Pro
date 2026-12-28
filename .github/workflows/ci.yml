@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Pillow
+        run: pip install pillow
+      - name: Build single file
+        run: python3 build.py
+      - name: Keep the file light
+        run: |
+          size=$(stat -c%s dist/JKCAD-Pro.html)
+          echo "JKCAD-Pro.html: $size bytes"
+          test "$size" -lt 1600000
+      - name: Logic tests
+        run: node tests/logic.cjs
+      - name: Headless browser tests
+        env:
+          CHROME: /usr/bin/google-chrome
+        run: node tests/headless.cjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JKCAD-Pro
+          path: dist/JKCAD-Pro.html
